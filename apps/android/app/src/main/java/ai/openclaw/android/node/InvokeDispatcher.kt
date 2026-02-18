@@ -20,6 +20,7 @@ class InvokeDispatcher(
   private val isForeground: () -> Boolean,
   private val cameraEnabled: () -> Boolean,
   private val locationEnabled: () -> Boolean,
+  private val appUpdateEnabled: () -> Boolean,
 ) {
   suspend fun handleInvoke(command: String, paramsJson: String?): GatewaySession.InvokeResult {
     // Check foreground requirement for canvas/camera/screen commands
@@ -164,7 +165,16 @@ class InvokeDispatcher(
       "debug.logs" -> debugHandler.handleLogs()
 
       // App update
-      "app.update" -> appUpdateHandler.handleUpdate(paramsJson)
+      "app.update" -> {
+        if (!appUpdateEnabled()) {
+          GatewaySession.InvokeResult.error(
+            code = "APP_UPDATE_DISABLED",
+            message = "APP_UPDATE_DISABLED: enable install-from-this-source in system Settings",
+          )
+        } else {
+          appUpdateHandler.handleUpdate(paramsJson)
+        }
+      }
 
       else ->
         GatewaySession.InvokeResult.error(

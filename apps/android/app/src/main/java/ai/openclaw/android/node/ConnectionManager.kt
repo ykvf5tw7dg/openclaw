@@ -23,6 +23,7 @@ class ConnectionManager(
   private val locationMode: () -> LocationMode,
   private val voiceWakeMode: () -> VoiceWakeMode,
   private val smsAvailable: () -> Boolean,
+  private val appUpdateAvailable: () -> Boolean,
   private val hasRecordAudioPermission: () -> Boolean,
   private val manualTls: () -> Boolean,
 ) {
@@ -104,7 +105,9 @@ class ConnectionManager(
         add("debug.logs")
         add("debug.ed25519")
       }
-      add("app.update")
+      if (appUpdateAvailable()) {
+        add("app.update")
+      }
     }
 
   fun buildCapabilities(): List<String> =

@@ -21,9 +21,13 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -56,7 +60,10 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -70,6 +77,7 @@ import ai.openclaw.android.WakeWords
 @Composable
 fun SettingsSheet(viewModel: MainViewModel) {
   val context = LocalContext.current
+  val uriHandler = LocalUriHandler.current
   val instanceId by viewModel.instanceId.collectAsState()
   val displayName by viewModel.displayName.collectAsState()
   val cameraEnabled by viewModel.cameraEnabled.collectAsState()
@@ -86,6 +94,7 @@ fun SettingsSheet(viewModel: MainViewModel) {
   val manualTls by viewModel.manualTls.collectAsState()
   val gatewayToken by viewModel.gatewayToken.collectAsState()
   val canvasDebugStatusEnabled by viewModel.canvasDebugStatusEnabled.collectAsState()
+  val systemConfigAccessState by viewModel.systemConfigAccessState.collectAsState()
   val statusText by viewModel.statusText.collectAsState()
   val serverName by viewModel.serverName.collectAsState()
   val remoteAddress by viewModel.remoteAddress.collectAsState()
@@ -95,7 +104,14 @@ fun SettingsSheet(viewModel: MainViewModel) {
 
   val listState = rememberLazyListState()
   val (wakeWordsText, setWakeWordsText) = remember { mutableStateOf("") }
+  val (systemConfigPassword, setSystemConfigPassword) = remember { mutableStateOf("") }
   val (advancedExpanded, setAdvancedExpanded) = remember { mutableStateOf(false) }
+  var showMitLicenseDialog by remember { mutableStateOf(false) }
+  val mitLicenseText =
+    remember {
+      loadAssetText(context = context, path = "LICENSE_OPENCLAW_MIT.txt")
+        ?: "MIT license text unavailable in this build."
+    }
   val focusManager = LocalFocusManager.current
   var wakeWordsHadFocus by remember { mutableStateOf(false) }
   val deviceModel =
@@ -141,6 +157,11 @@ fun SettingsSheet(viewModel: MainViewModel) {
   }
 
   LaunchedEffect(wakeWords) { setWakeWordsText(wakeWords.joinToString(", ")) }
+  LaunchedEffect(systemConfigAccessState.locked) {
+    if (!systemConfigAccessState.locked) {
+      setSystemConfigPassword("")
+    }
+  }
   val commitWakeWords = {
     val parsed = WakeWords.parseIfChanged(wakeWordsText, wakeWords)
     if (parsed != null) {
@@ -709,7 +730,116 @@ fun SettingsSheet(viewModel: MainViewModel) {
       )
     }
 
+    item { HorizontalDivider() }
+
+    // About and licenses
+    item { Text("About & Licenses", style = MaterialTheme.typography.titleSmall) }
+    item { Text("This product contains software derived from OpenClaw (MIT License).") }
+    item { Text("Original project: OpenClaw - Copyright (c) the OpenClaw contributors.") }
+    item { Text("Modifications: Copyright (c) yoshinn.") }
+    item { Text("The MIT License text is provided in this distribution.") }
+    item {
+      ListItem(
+        headlineContent = { Text("Original project") },
+        supportingContent = { Text("https://github.com/openclaw/openclaw") },
+        trailingContent = {
+          TextButton(onClick = { uriHandler.openUri("https://github.com/openclaw/openclaw") }) {
+            Text("Open")
+          }
+        },
+      )
+    }
+    item {
+      ListItem(
+        headlineContent = { Text("MIT License") },
+        supportingContent = { Text("Open the bundled license text (offline).") },
+        trailingContent = {
+          TextButton(onClick = { showMitLicenseDialog = true }) {
+            Text("View")
+          }
+        },
+      )
+    }
+
+    item { HorizontalDivider() }
+
+    // System Config
+    item { Text("System Config", style = MaterialTheme.typography.titleSmall) }
+    if (systemConfigAccessState.locked) {
+      item {
+        Text(
+          "Locked. Enter password to access system parameters.",
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+      item {
+        OutlinedTextField(
+          value = systemConfigPassword,
+          onValueChange = setSystemConfigPassword,
+          label = { Text("Password") },
+          modifier = Modifier.fillMaxWidth(),
+          singleLine = true,
+          visualTransformation = PasswordVisualTransformation(),
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+          keyboardActions = KeyboardActions(onDone = { viewModel.unlockSystemConfig(systemConfigPassword) }),
+        )
+      }
+      item {
+        Button(
+          onClick = { viewModel.unlockSystemConfig(systemConfigPassword) },
+          enabled = systemConfigPassword.isNotEmpty(),
+        ) {
+          Text("Unlock")
+        }
+      }
+      val unlockError = systemConfigAccessState.unlockError
+      if (!unlockError.isNullOrBlank()) {
+        item {
+          Text(
+            unlockError,
+            color = MaterialTheme.colorScheme.error,
+          )
+        }
+      }
+    } else {
+      item {
+        Text(
+          "Unlocked. System parameter controls are enabled for this app process.",
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+      item {
+        Button(onClick = viewModel::lockSystemConfig) {
+          Text("Lock")
+        }
+      }
+    }
+
     item { Spacer(modifier = Modifier.height(20.dp)) }
+  }
+
+  if (showMitLicenseDialog) {
+    AlertDialog(
+      onDismissRequest = { showMitLicenseDialog = false },
+      title = { Text("MIT License (OpenClaw)") },
+      text = {
+        SelectionContainer {
+          Column(
+            modifier =
+              Modifier
+                .heightIn(max = 420.dp)
+                .verticalScroll(rememberScrollState()),
+          ) {
+            Text(mitLicenseText)
+          }
+        }
+      },
+      confirmButton = {
+        TextButton(onClick = { showMitLicenseDialog = false }) {
+          Text("Close")
+        }
+      },
+    )
   }
 }
 
@@ -720,4 +850,11 @@ private fun openAppSettings(context: Context) {
       Uri.fromParts("package", context.packageName, null),
     )
   context.startActivity(intent)
+}
+
+private fun loadAssetText(context: Context, path: String): String? {
+  return runCatching {
+      context.assets.open(path).bufferedReader().use { it.readText() }
+    }
+    .getOrNull()
 }

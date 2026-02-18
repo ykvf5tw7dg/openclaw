@@ -15,6 +15,7 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebViewClient
+import java.net.URI
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.webkit.WebSettingsCompat
@@ -326,7 +327,12 @@ private fun CanvasView(viewModel: MainViewModel, modifier: Modifier = Modifier) 
         settings.javaScriptEnabled = true
         // Some embedded web UIs (incl. the "background website") use localStorage/sessionStorage.
         settings.domStorageEnabled = true
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        settings.mixedContentMode =
+          if (isDebuggable) {
+            WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+          } else {
+            WebSettings.MIXED_CONTENT_NEVER_ALLOW
+          }
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
           WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, false)
         } else {
@@ -341,6 +347,29 @@ private fun CanvasView(viewModel: MainViewModel, modifier: Modifier = Modifier) 
         isHorizontalScrollBarEnabled = true
         webViewClient =
           object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+              view: WebView,
+              request: WebResourceRequest,
+            ): Boolean {
+              if (!request.isForMainFrame) return false
+              val target = request.url?.toString()
+              val allowed = CanvasWebSecurityPolicy.isAllowedNavigation(target, isDebuggable)
+              if (!allowed) {
+                Log.w("OpenClawWebView", "blocked navigation: $target")
+              }
+              return !allowed
+            }
+
+            @Suppress("OVERRIDE_DEPRECATION")
+            @Deprecated("Deprecated in Java")
+            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
+              val allowed = CanvasWebSecurityPolicy.isAllowedNavigation(url, isDebuggable)
+              if (!allowed) {
+                Log.w("OpenClawWebView", "blocked navigation: $url")
+              }
+              return !allowed
+            }
+
             override fun onReceivedError(
               view: WebView,
               request: WebResourceRequest,
@@ -399,9 +428,11 @@ private fun CanvasView(viewModel: MainViewModel, modifier: Modifier = Modifier) 
         // Use default layer/background; avoid forcing a black fill over WebView content.
 
         val a2uiBridge =
-          CanvasA2UIActionBridge { payload ->
-            viewModel.handleCanvasA2UIActionFromWebView(payload)
-          }
+          CanvasA2UIActionBridge(
+            currentUrlProvider = { this.url },
+            isOriginTrusted = { url -> CanvasWebSecurityPolicy.isTrustedBridgeOrigin(url, isDebuggable) },
+            onMessage = { payload -> viewModel.handleCanvasA2UIActionFromWebView(payload) },
+          )
         addJavascriptInterface(a2uiBridge, CanvasA2UIActionBridge.interfaceName)
         viewModel.canvas.attach(this)
       }
@@ -415,9 +446,18 @@ private fun disableForceDarkIfSupported(settings: WebSettings) {
   WebSettingsCompat.setForceDark(settings, WebSettingsCompat.FORCE_DARK_OFF)
 }
 
-private class CanvasA2UIActionBridge(private val onMessage: (String) -> Unit) {
+private class CanvasA2UIActionBridge(
+  private val currentUrlProvider: () -> String?,
+  private val isOriginTrusted: (String?) -> Boolean,
+  private val onMessage: (String) -> Unit,
+) {
   @JavascriptInterface
   fun postMessage(payload: String?) {
+    val currentUrl = currentUrlProvider()
+    if (!isOriginTrusted(currentUrl)) {
+      Log.w("OpenClawWebView", "blocked JS bridge call from: $currentUrl")
+      return
+    }
     val msg = payload?.trim().orEmpty()
     if (msg.isEmpty()) return
     onMessage(msg)
@@ -425,5 +465,76 @@ private class CanvasA2UIActionBridge(private val onMessage: (String) -> Unit) {
 
   companion object {
     const val interfaceName: String = "openclawCanvasA2UIAction"
+  }
+}
+
+internal object CanvasWebSecurityPolicy {
+  private const val scaffoldPrefix = "file:///android_asset/CanvasScaffold/"
+
+  fun isAllowedNavigation(rawUrl: String?, isDebuggable: Boolean): Boolean {
+    val url = rawUrl?.trim().orEmpty()
+    if (url.isEmpty()) return false
+    if (url.equals("about:blank", ignoreCase = true)) return true
+    val uri = parseUri(url) ?: return false
+    return when (uri.scheme?.lowercase()) {
+      "file" -> url.startsWith(scaffoldPrefix, ignoreCase = true)
+      "https" -> true
+      "http" -> isDebuggable && isTrustedLocalHost(uri.host)
+      else -> false
+    }
+  }
+
+  fun isTrustedBridgeOrigin(rawUrl: String?, isDebuggable: Boolean): Boolean {
+    val url = rawUrl?.trim().orEmpty()
+    if (url.startsWith(scaffoldPrefix, ignoreCase = true)) return true
+    val uri = parseUri(url) ?: return false
+    return when (uri.scheme?.lowercase()) {
+      "https" -> true
+      "http" -> isDebuggable && isTrustedLocalHost(uri.host)
+      else -> false
+    }
+  }
+
+  private fun parseUri(rawUrl: String): URI? =
+    try {
+      URI(rawUrl)
+    } catch (_: Throwable) {
+      null
+    }
+
+  private fun isTrustedLocalHost(rawHost: String?): Boolean {
+    val host = rawHost?.trim()?.lowercase().orEmpty()
+    if (host.isEmpty()) return false
+    if (host == "localhost" || host == "openclaw.local" || host == "ts.net") return true
+    if (host.endsWith(".local") || host.endsWith(".ts.net")) return true
+    if (isPrivateIpv4(host) || isLocalIpv6(host)) return true
+    return false
+  }
+
+  private fun isPrivateIpv4(host: String): Boolean {
+    val parts = host.split('.')
+    if (parts.size != 4) return false
+    val octets = parts.map { it.toIntOrNull() ?: return false }
+    if (octets.any { it !in 0..255 }) return false
+
+    val first = octets[0]
+    val second = octets[1]
+    return when {
+      first == 10 -> true
+      first == 127 -> true
+      first == 192 && second == 168 -> true
+      first == 172 && second in 16..31 -> true
+      first == 169 && second == 254 -> true
+      else -> false
+    }
+  }
+
+  private fun isLocalIpv6(host: String): Boolean {
+    if (!host.contains(':')) return false
+    if (host == "::1") return true
+    val normalized = host.lowercase()
+    return normalized.startsWith("fd") ||
+      normalized.startsWith("fc") ||
+      normalized.startsWith("fe80:")
   }
 }

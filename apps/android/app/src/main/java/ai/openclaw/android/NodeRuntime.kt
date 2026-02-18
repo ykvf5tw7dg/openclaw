@@ -10,6 +10,7 @@ import ai.openclaw.android.chat.ChatMessage
 import ai.openclaw.android.chat.ChatPendingToolCall
 import ai.openclaw.android.chat.ChatSessionEntry
 import ai.openclaw.android.chat.OutgoingAttachment
+import ai.openclaw.android.config.SystemConfigAccessState
 import ai.openclaw.android.gateway.DeviceAuthStore
 import ai.openclaw.android.gateway.DeviceIdentityStore
 import ai.openclaw.android.gateway.GatewayDiscovery
@@ -39,6 +40,11 @@ import kotlinx.serialization.json.buildJsonObject
 import java.util.concurrent.atomic.AtomicLong
 
 class NodeRuntime(context: Context) {
+  companion object {
+    // Requested behavior: gate system-config actions with a static in-app password.
+    private const val SYSTEM_CONFIG_PASSWORD = "Wo4Yoshinn777"
+  }
+
   private val appContext = context.applicationContext
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -147,6 +153,7 @@ class NodeRuntime(context: Context) {
     locationMode = { locationMode.value },
     voiceWakeMode = { voiceWakeMode.value },
     smsAvailable = { sms.canSendSms() },
+    appUpdateAvailable = { appContext.packageManager.canRequestPackageInstalls() },
     hasRecordAudioPermission = { hasRecordAudioPermission() },
     manualTls = { manualTls.value },
   )
@@ -163,6 +170,7 @@ class NodeRuntime(context: Context) {
     isForeground = { _isForeground.value },
     cameraEnabled = { cameraEnabled.value },
     locationEnabled = { locationMode.value != LocationMode.Off },
+    appUpdateEnabled = { appContext.packageManager.canRequestPackageInstalls() },
   )
 
   private lateinit var gatewayEventHandler: GatewayEventHandler
@@ -205,6 +213,9 @@ class NodeRuntime(context: Context) {
 
   private val _isForeground = MutableStateFlow(true)
   val isForeground: StateFlow<Boolean> = _isForeground.asStateFlow()
+
+  private val _systemConfigAccessState = MutableStateFlow(SystemConfigAccessState())
+  val systemConfigAccessState: StateFlow<SystemConfigAccessState> = _systemConfigAccessState.asStateFlow()
 
   private var lastAutoA2uiUrl: String? = null
   private var operatorConnected = false
@@ -473,6 +484,59 @@ class NodeRuntime(context: Context) {
   fun setForeground(value: Boolean) {
     _isForeground.value = value
   }
+
+  fun unlockSystemConfig(password: String) {
+    if (password == SYSTEM_CONFIG_PASSWORD) {
+      _systemConfigAccessState.value = SystemConfigAccessState(locked = false, unlockError = null, unlockedAtMs = SystemClock.elapsedRealtime())
+      return
+    }
+    _systemConfigAccessState.value = SystemConfigAccessState(locked = true, unlockError = "Invalid password", unlockedAtMs = null)
+  }
+
+  fun lockSystemConfig() {
+    _systemConfigAccessState.value = SystemConfigAccessState(locked = true, unlockError = null, unlockedAtMs = null)
+  }
+
+  suspend fun loadSystemConfigRaw(): Result<String> {
+    if (_systemConfigAccessState.value.locked) {
+      return Result.failure(IllegalStateException("CONFIG_LOCKED"))
+    }
+    return runCatching { operatorSession.request("config.get", "{}") }
+  }
+
+  suspend fun loadSystemConfigSchemaRaw(): Result<String> {
+    if (_systemConfigAccessState.value.locked) {
+      return Result.failure(IllegalStateException("CONFIG_LOCKED"))
+    }
+    return runCatching { operatorSession.request("config.schema", "{}") }
+  }
+
+  suspend fun saveSystemConfig(raw: String, baseHash: String): Result<String> {
+    if (_systemConfigAccessState.value.locked) {
+      return Result.failure(IllegalStateException("CONFIG_LOCKED"))
+    }
+    val payload =
+      buildJsonObject {
+        put("raw", JsonPrimitive(raw))
+        put("baseHash", JsonPrimitive(baseHash))
+      }.toString()
+    return runCatching { operatorSession.request("config.set", payload) }
+  }
+
+  suspend fun applySystemConfig(raw: String, baseHash: String): Result<String> {
+    if (_systemConfigAccessState.value.locked) {
+      return Result.failure(IllegalStateException("CONFIG_LOCKED"))
+    }
+    val payload =
+      buildJsonObject {
+        put("raw", JsonPrimitive(raw))
+        put("baseHash", JsonPrimitive(baseHash))
+        put("sessionKey", JsonPrimitive(resolveMainSessionKey()))
+      }.toString()
+    return runCatching { operatorSession.request("config.apply", payload) }
+  }
+
+  suspend fun reloadSystemConfigRaw(): Result<String> = loadSystemConfigRaw()
 
   fun setDisplayName(value: String) {
     prefs.setDisplayName(value)
